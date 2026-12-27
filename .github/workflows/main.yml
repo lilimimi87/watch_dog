@@ -1,0 +1,146 @@
+
+name: HLS Streaming Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "Authorized M3U8 source"
+        required: true
+        default: "https://tv.alterna.ar/web/live.m3u8"
+
+jobs:
+  streaming-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+
+          wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O cloudflared
+
+          chmod +x cloudflared
+
+      - name: Start and test HLS
+        env:
+          SOURCE: ${{ inputs.source }}
+        run: |
+          mkdir -p live
+
+          ffmpeg -y \
+            -i "$SOURCE" \
+            -c:v copy \
+            -c:a aac \
+            -f hls \
+            -hls_time 4 \
+            -hls_list_size 6 \
+            -hls_flags delete_segments+omit_endlist+temp_file \
+            -hls_start_number_source epoch \
+            live/stream.m3u8 > ffmpeg.log 2>&1 &
+
+          FFMPEG_PID=$!
+
+          cat > server.py <<'PY'
+          from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+          class Handler(SimpleHTTPRequestHandler):
+
+              def end_headers(self):
+                  self.send_header("Access-Control-Allow-Origin", "*")
+                  self.send_header("Cache-Control", "no-cache, no-store")
+                  super().end_headers()
+
+              def __init__(self, *args, **kwargs):
+                  super().__init__(*args, directory="live", **kwargs)
+
+              extensions_map = {
+                  **SimpleHTTPRequestHandler.extensions_map,
+                  ".m3u8": "application/vnd.apple.mpegurl",
+                  ".ts": "video/mp2t"
+              }
+
+          ThreadingHTTPServer(
+              ("127.0.0.1", 8888), Handler
+          ).serve_forever()
+          PY
+
+          python3 server.py > http.log 2>&1 &
+          SERVER_PID=$!
+
+          ./cloudflared tunnel \
+            --protocol http2 \
+            --url http://127.0.0.1:8888 \
+            > cloudflare.log 2>&1 &
+
+          CLOUDFLARE_PID=$!
+
+          trap 'kill "$FFMPEG_PID" "$SERVER_PID" "$CLOUDFLARE_PID" 2>/dev/null || true' EXIT
+
+          echo "Waiting for Cloudflare URL..."
+
+          URL=""
+
+          for i in $(seq 1 60); do
+            URL=$(grep -aoE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' cloudflare.log | head -n 1 || true)
+
+            if [ -n "$URL" ]; then
+              break
+            fi
+
+            sleep 2
+          done
+
+          if [ -z "$URL" ]; then
+            cat cloudflare.log
+            exit 1
+          fi
+
+          LIVE_URL="$URL/stream.m3u8"
+
+          echo "LIVE URL: $LIVE_URL"
+          echo "Waiting for URL activation..."
+
+          READY=false
+
+          for i in $(seq 1 30); do
+
+            if ! kill -0 "$FFMPEG_PID" 2>/dev/null; then
+              echo "FFmpeg stopped"
+              tail -n 50 ffmpeg.log
+              exit 1
+            fi
+
+            if curl -fsS --max-time 5 "$LIVE_URL" -o playlist.m3u8 && grep -q '#EXTINF' playlist.m3u8; then
+              READY=true
+              break
+            fi
+
+            echo "Attempt $i: Waiting..."
+            sleep 5
+
+          done
+
+          if [ "$READY" != "true" ]; then
+            echo "Cloudflare URL not ready"
+            tail -n 50 cloudflare.log
+            exit 1
+          fi
+
+          echo "================================"
+          echo "STREAM READY"
+          echo "$LIVE_URL"
+          echo "================================"
+
+          echo "### Live stream test" >> "$GITHUB_STEP_SUMMARY"
+          echo "$LIVE_URL" >> "$GITHUB_STEP_SUMMARY"
+
+          # Short playback validation window
+          for i in $(seq 1 30); do
+            kill -0 "$FFMPEG_PID" || exit 1
+            kill -0 "$SERVER_PID" || exit 1
+            kill -0 "$CLOUDFLARE_PID" || exit 1
+            sleep 10
+          done
